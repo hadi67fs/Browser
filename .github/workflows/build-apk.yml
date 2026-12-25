@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -53,3 +55,17 @@ jobs:
         with:
           name: ProxyBrowserManager-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish Direct APK Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ProxyBrowserManager.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ProxyBrowserManager.apk --clobber
+          else
+            gh release create latest ProxyBrowserManager.apk \
+              --title "Latest APK" \
+              --notes "Direct APK download (Proxy & Browser Testing Manager)"
+          fi
