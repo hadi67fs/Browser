@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Proxy &amp; Browser</string>
+    <string name="app_full_title">Proxy &amp; Browser Testing Manager</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_proxies">Proxies</string>
+    <string name="nav_profiles">Profiles</string>
+    <string name="nav_sessions">Sessions</string>
+    <string name="nav_testing">Testing</string>
+    <string name="nav_settings">Settings</string>
+    <string name="platform_disclaimer">Browser compatibility profiles simulate User-Agent, viewport metrics, and client hints for testing. They do not virtualize physical hardware or OS kernels.</string>
+    <string name="policy_notice">Use only authorized testing targets and respect website rate limits and advertising policies.</string>
+</resources>

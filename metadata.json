@@ -1,0 +1,6 @@
+{
+  "name": "Proxy & Browser",
+  "description": "Proxy connectivity testing, device compatibility profiles, isolated browser sessions, and website compatibility testing manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
