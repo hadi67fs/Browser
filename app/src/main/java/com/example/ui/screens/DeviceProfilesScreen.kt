@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -354,6 +356,7 @@ private fun SpecPill(text: String, modifier: Modifier = Modifier) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddCustomProfileDialog(
   onSave: (String, String, String, String, String, String, String, String, String, String, Int, Int) -> Unit,
@@ -383,9 +386,10 @@ private fun AddCustomProfileDialog(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier.fillMaxWidth()
       ) {
-        Row(
-          modifier = Modifier.horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(6.dp)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
           listOf("Android", "Windows", "macOS", "MacBook").forEach { cat ->
             FilterChip(

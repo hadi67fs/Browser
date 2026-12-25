@@ -159,6 +159,12 @@ class ProxyAndWebsiteEngineTest {
       assertTrue("Expected SOCKS5 proxy working, got error: ${socksOutcome.errorMessage}", socksOutcome.working)
       assertEquals("127.0.0.1", socksOutcome.exitIp)
 
+      // Test automatic protocol detection (unlabeled SOCKS5 server marked as HTTP)
+      val unlabeledSocks = ProxyEntity(host = "127.0.0.1", port = socksPort, protocol = ProxyProtocol.HTTP.name)
+      val probedOutcome = proxyEngine.testProxy(unlabeledSocks, settings, autoProbeProtocol = true)
+      assertTrue("Expected auto-probe to detect SOCKS5, got: ${probedOutcome.errorMessage}", probedOutcome.working)
+      assertEquals(ProxyProtocol.SOCKS5.name, probedOutcome.detectedProtocol)
+
       // Test failing proxy (closed port)
       val deadPort = ServerSocket(0).use { it.localPort }
       val deadProxy = ProxyEntity(host = "127.0.0.1", port = deadPort, protocol = ProxyProtocol.SOCKS5.name)

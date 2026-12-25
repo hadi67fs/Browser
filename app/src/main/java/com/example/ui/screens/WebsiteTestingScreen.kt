@@ -73,12 +73,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import com.example.browser.BrowserSessionManager
 import com.example.data.db.AppSettingsEntity
 import com.example.data.db.DeviceProfileEntity
 import com.example.data.db.ProxyEntity
 import com.example.data.db.TestStatus
 import com.example.data.db.WebsiteTestEntity
+import com.example.network.NetworkHealthStatus
 import com.example.network.TimezoneLocaleHelper
 import com.example.ui.ActiveDwellSession
 import com.example.ui.WebsiteTestProxyMode
@@ -99,6 +103,7 @@ fun WebsiteTestingScreen(
   settings: AppSettingsEntity,
   testHistory: List<WebsiteTestEntity>,
   runState: WebsiteTestRunState,
+  networkStatus: NetworkHealthStatus = NetworkHealthStatus(),
   sessionManager: BrowserSessionManager,
   onStartTest: (
     url: String,
@@ -135,6 +140,12 @@ fun WebsiteTestingScreen(
   var showClearDialog by remember { mutableStateOf(false) }
 
   val workingCount = remember(proxies) { proxies.count { it.status == "WORKING" } }
+
+  LaunchedEffect(proxies) {
+    if (selectedProxyId == null || proxies.none { it.id == selectedProxyId }) {
+      selectedProxyId = proxies.firstOrNull { it.status == "WORKING" }?.id ?: proxies.firstOrNull()?.id
+    }
+  }
 
   LaunchedEffect(workingCount) {
     if (!userPickedMode && workingCount > 0) {
@@ -173,7 +184,22 @@ fun WebsiteTestingScreen(
         border = BorderStroke(1.dp, statusColors.borderSubtle)
       ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Text("Website Compatibility & Proxy Runner", style = MaterialTheme.typography.titleMedium)
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = "Website & Proxy Runner",
+              style = MaterialTheme.typography.titleMedium,
+              modifier = Modifier.weight(1f)
+            )
+            StatusBadge(
+              label = networkStatus.transportLabel,
+              color = if (networkStatus.isOnline) statusColors.success else MaterialTheme.colorScheme.error,
+              containerColor = if (networkStatus.isOnline) statusColors.successContainer else MaterialTheme.colorScheme.errorContainer
+            )
+          }
 
           OutlinedTextField(
             value = urlInput,
@@ -181,6 +207,14 @@ fun WebsiteTestingScreen(
             label = { Text("Website or Link URL") },
             placeholder = { Text("https://example.com") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+            keyboardActions = KeyboardActions(
+              onGo = {
+                if (!runState.isRunning && urlInput.isNotBlank()) {
+                  onStartTest(urlInput, proxyMode, selectedProxyId, randomizeProfile, selectedProfileId, dwellSeconds)
+                }
+              }
+            ),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("website_url_input")
@@ -403,6 +437,43 @@ fun WebsiteTestingScreen(
       }
     }
 
+    // Connecting Progress (shown while Geo-IP & initial route fetch are in flight)
+    item {
+      AnimatedVisibility(visible = runState.isRunning && runState.activeDwell == null) {
+        Card(
+          shape = MaterialTheme.shapes.large,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+          modifier = Modifier.testTag("website_connecting_card")
+        ) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "Route ${runState.completedCount + 1}/${runState.totalCount.coerceAtLeast(1)} • Connecting...",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.primary
+              )
+              StatusBadge(
+                label = "CONNECTING",
+                color = statusColors.warning,
+                containerColor = statusColors.warningContainer
+              )
+            }
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp))
+            Text(
+              text = runState.statusMessage ?: "Opening proxy tunnel and loading ${runState.activeUrl ?: "URL"}...",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+        }
+      }
+    }
+
     // Active Isolated WebView Dwell Runner
     item {
       val dwell = runState.activeDwell
@@ -537,8 +608,13 @@ private fun LiveDwellRunnerCard(
           .height(6.dp)
       )
 
+      val displayDeviceName = if (dwell.profile.name.startsWith(dwell.profile.brand, ignoreCase = true)) {
+        dwell.profile.name
+      } else {
+        "${dwell.profile.brand} ${dwell.profile.name}"
+      }
       Text(
-        text = "Device: ${dwell.profile.brand} ${dwell.profile.name} • ${dwell.profile.osVersion} • ${dwell.profile.ramProfile} RAM • ${dwell.profile.storageProfile} ROM",
+        text = "Device: $displayDeviceName • ${dwell.profile.osVersion} • ${dwell.profile.ramProfile} RAM • ${dwell.profile.storageProfile} ROM",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurface
       )

@@ -47,4 +47,33 @@ class ProxyParserTest {
     assertEquals(1, bareIp.invalid.size)
     assertTrue(bareIp.invalid.first().reason.contains("Missing port"))
   }
+
+  @Test
+  fun `auto-detects mixed HTTP HTTPS SOCKS4 SOCKS5 formats in bulk files`() {
+    val raw = """
+      IP,Port,Protocol,Country
+      45.10.20.1,1080,SOCKS5,US
+      45.10.20.2:4145 | SOCKS4 | DE
+      socks5 45.10.20.3:1080
+      45.10.20.4:8443 (HTTPS)
+      45.10.20.5 8080 http
+      # SOCKS5 section
+      45.10.20.6:1081
+      # HTTP section
+      45.10.20.7:3128
+    """.trimIndent()
+
+    val result = ProxyParser.parseBulk(raw, defaultProtocol = ProxyProtocol.HTTP)
+    assertEquals(0, result.invalid.size)
+    assertEquals(7, result.valid.size)
+    assertEquals("SOCKS5", result.valid[0].protocol)
+    assertEquals("SOCKS4", result.valid[1].protocol)
+    assertEquals("SOCKS5", result.valid[2].protocol)
+    assertEquals("HTTPS", result.valid[3].protocol)
+    assertEquals("HTTP", result.valid[4].protocol)
+    assertEquals("SOCKS5", result.valid[5].protocol)
+    assertEquals("HTTP", result.valid[6].protocol)
+    assertEquals(3, result.detectedProtocolCounts["SOCKS5"])
+    assertEquals(2, result.detectedProtocolCounts["HTTP"])
+  }
 }

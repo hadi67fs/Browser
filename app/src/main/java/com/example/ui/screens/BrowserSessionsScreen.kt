@@ -16,9 +16,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -298,6 +303,7 @@ fun BrowserSessionsScreen(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionCard(
   session: BrowserSessionEntity,
@@ -392,12 +398,11 @@ private fun SessionCard(
         color = MaterialTheme.colorScheme.onSurfaceVariant
       )
 
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .horizontalScroll(rememberScrollState()),
+      FlowRow(
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically
       ) {
         Button(
           onClick = onStartAndOpen,
@@ -556,6 +561,16 @@ private fun LiveSessionBrowserView(
           onValueChange = { urlBarText = it },
           singleLine = true,
           textStyle = MaterialTheme.typography.labelSmall,
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+          keyboardActions = KeyboardActions(
+            onGo = {
+              val target = com.example.ui.MainViewModel.normalizeUrl(urlBarText)
+              if (target != null) {
+                urlBarText = target
+                webViewRef?.loadUrl(target)
+              }
+            }
+          ),
           modifier = Modifier
             .weight(1f)
             .testTag("browser_url_input")

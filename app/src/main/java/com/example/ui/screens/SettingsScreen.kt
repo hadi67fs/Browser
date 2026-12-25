@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,6 +55,7 @@ import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.LocalStatusColors
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
   settings: AppSettingsEntity,
@@ -60,6 +63,7 @@ fun SettingsScreen(
   onUpdateSettings: ((AppSettingsEntity) -> AppSettingsEntity) -> Unit,
   onResetSettings: () -> Unit,
   onClearErrorLogs: () -> Unit,
+  onNotify: (String) -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   val statusColors = LocalStatusColors.current
@@ -130,13 +134,13 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodyMedium
           )
           Slider(
-            value = settings.proxyConcurrencyLimit.toFloat(),
+            value = settings.proxyConcurrencyLimit.coerceIn(1, 50).toFloat(),
             onValueChange = {
-              val conc = it.roundToInt().coerceIn(1, 16)
+              val conc = it.roundToInt().coerceIn(1, 50)
               onUpdateSettings { s -> s.copy(proxyConcurrencyLimit = conc) }
             },
-            valueRange = 1f..16f,
-            steps = 14,
+            valueRange = 1f..50f,
+            steps = 48,
             modifier = Modifier.testTag("settings_concurrency_slider")
           )
 
@@ -192,11 +196,10 @@ fun SettingsScreen(
 
           Text("Default Proxy Protocol", style = MaterialTheme.typography.bodyMedium)
           val defaultProto = ProxyProtocol.fromString(settings.defaultProxyProtocol)
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
           ) {
             ProxyProtocol.entries.forEach { proto ->
               FilterChip(
@@ -239,6 +242,7 @@ fun SettingsScreen(
               val clean = testTargetUrl.trim().ifBlank { "https://httpbin.org/ip" }
               testTargetUrl = clean
               onUpdateSettings { it.copy(proxyTestTargetUrl = clean) }
+              onNotify("Proxy verification target URL saved.")
             },
             modifier = Modifier.testTag("settings_save_target_url")
           ) {

@@ -175,8 +175,8 @@ data class WebsiteTestEntity(
 data class AppSettingsEntity(
   @PrimaryKey val id: Int = 1,
   val themeMode: String = ThemePreference.SYSTEM.name,
-  val proxyTimeoutSeconds: Int = 10,
-  val proxyConcurrencyLimit: Int = 5,
+  val proxyTimeoutSeconds: Int = 7,
+  val proxyConcurrencyLimit: Int = 20,
   val maxActiveSessions: Int = 3,
   val defaultProxyProtocol: String = ProxyProtocol.HTTP.name,
   val proxyTestTargetUrl: String = "https://httpbin.org/ip",

@@ -19,6 +19,8 @@ import com.example.data.db.TestStatus
 import com.example.data.db.WebsiteTestEntity
 import com.example.data.repository.AppRepository
 import com.example.network.InvalidProxyLine
+import com.example.network.NetworkConnectivityMonitor
+import com.example.network.NetworkHealthStatus
 import com.example.network.ProxyGeoContext
 import com.example.network.ProxyParser
 import com.example.network.ProxyTestingEngine
@@ -31,8 +33,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -67,7 +71,8 @@ data class ProxyTestingProgress(
 data class ProxyImportReport(
   val addedCount: Int,
   val skippedDuplicates: Int,
-  val invalidLines: List<InvalidProxyLine>
+  val invalidLines: List<InvalidProxyLine>,
+  val detectedProtocolCounts: Map<String, Int> = emptyMap()
 )
 
 enum class WebsiteTestProxyMode(val label: String) {
@@ -94,6 +99,7 @@ data class ActiveDwellSession(
 data class WebsiteTestRunState(
   val isRunning: Boolean = false,
   val activeUrl: String? = null,
+  val statusMessage: String? = null,
   val activeDwell: ActiveDwellSession? = null,
   val completedCount: Int = 0,
   val totalCount: Int = 0,
@@ -104,8 +110,12 @@ class MainViewModel(
   private val repository: AppRepository,
   private val proxyEngine: ProxyTestingEngine,
   private val websiteEngine: WebsiteTestingEngine,
-  val sessionManager: BrowserSessionManager
+  val sessionManager: BrowserSessionManager,
+  private val networkMonitor: NetworkConnectivityMonitor? = null
 ) : ViewModel() {
+
+  val networkStatus: StateFlow<NetworkHealthStatus> = networkMonitor?.status
+    ?: MutableStateFlow(NetworkHealthStatus(true, "Network Ready")).asStateFlow()
 
   val proxies: StateFlow<List<ProxyEntity>> = repository.proxies
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -158,6 +168,7 @@ class MainViewModel(
   val uiMessage: StateFlow<String?> = _uiMessage.asStateFlow()
 
   private var proxyTestJob: Job? = null
+  private var singleProxyTestJob: Job? = null
   private var websiteTestJob: Job? = null
   private var autoAssignCursor = 0
 
@@ -205,7 +216,8 @@ class MainViewModel(
         _lastImportReport.value = ProxyImportReport(
           addedCount = added,
           skippedDuplicates = totalDupes,
-          invalidLines = parseResult.invalid
+          invalidLines = parseResult.invalid,
+          detectedProtocolCounts = parseResult.detectedProtocolCounts
         )
       } finally {
         _isImportingProxies.value = false
@@ -215,7 +227,13 @@ class MainViewModel(
 
   fun testProxies(onlyUntested: Boolean = false) {
     if (proxyTestJob?.isActive == true) return
+    networkMonitor?.refresh()
+    if (networkMonitor != null && !networkMonitor.readCurrentStatus().isOnline) {
+      _uiMessage.value = "No internet connection detected on device. Check Wi-Fi or mobile data."
+      return
+    }
 
+    proxyEngine.resetCancellationFlag()
     proxyTestJob = viewModelScope.launch {
       val currentSettings = repository.getSettings()
       val all = repository.getAllProxies()
@@ -237,17 +255,18 @@ class MainViewModel(
 
       _proxyProgress.value = ProxyTestingProgress(isRunning = true, testedCount = 0, totalCount = total)
 
-      val semaphore = Semaphore(currentSettings.proxyConcurrencyLimit.coerceIn(1, 16))
+      val semaphore = Semaphore(currentSettings.proxyConcurrencyLimit.coerceIn(1, 50))
 
       try {
         coroutineScope {
           targets.map { proxy ->
             launch {
               semaphore.withPermit {
+                ensureActive()
                 _proxyProgress.update { it.copy(currentEndpoint = proxy.displayAddress()) }
-                repository.updateProxy(proxy.copy(status = ProxyStatus.TESTING.name, lastError = null))
 
-                val outcome = proxyEngine.testProxy(proxy, currentSettings)
+                val outcome = proxyEngine.testProxy(proxy, currentSettings, autoProbeProtocol = true)
+                ensureActive()
                 val updated = proxy.applyOutcome(outcome)
                 repository.updateProxy(updated)
 
@@ -255,11 +274,13 @@ class MainViewModel(
                   workingCount.incrementAndGet()
                 } else {
                   failedCount.incrementAndGet()
-                  repository.logError(
-                    source = "PROXY_ENGINE",
-                    summary = "Proxy failed: ${proxy.displayAddress()}",
-                    details = outcome.errorMessage ?: "Connection failed"
-                  )
+                  if (total <= 20) {
+                    repository.logError(
+                      source = "PROXY_ENGINE",
+                      summary = "Proxy failed: ${proxy.displayAddress()}",
+                      details = outcome.errorMessage ?: "Connection failed"
+                    )
+                  }
                 }
 
                 val done = completed.incrementAndGet()
@@ -269,6 +290,14 @@ class MainViewModel(
           }
         }
 
+        if (total > 20 && failedCount.get() > 0) {
+          repository.logError(
+            source = "PROXY_ENGINE",
+            summary = "Batch proxy test: ${failedCount.get()} of $total failed",
+            details = "${workingCount.get()} working, ${failedCount.get()} failed across $total tested endpoints."
+          )
+        }
+
         repository.logActivity(
           category = "PROXY",
           title = "Proxy batch test finished ($total tested)",
@@ -276,45 +305,67 @@ class MainViewModel(
         )
         _uiMessage.value = "Tested $total proxies: ${workingCount.get()} working, ${failedCount.get()} failed."
       } catch (_: CancellationException) {
-        // Revert any proxy left in TESTING state
-        repository.getAllProxies()
-          .filter { it.status == ProxyStatus.TESTING.name }
-          .forEach { repository.updateProxy(it.copy(status = ProxyStatus.UNTESTED.name)) }
-        repository.logActivity(
-          category = "PROXY",
-          title = "Proxy testing stopped",
-          subtitle = "${completed.get()} of $total completed before cancellation"
-        )
-        _uiMessage.value = "Proxy testing stopped (${completed.get()}/$total completed)."
+        withContext(NonCancellable) {
+          repository.resetStuckTestingProxies()
+          repository.logActivity(
+            category = "PROXY",
+            title = "Proxy testing stopped",
+            subtitle = "${completed.get()} of $total completed before stop"
+          )
+          _uiMessage.value = "Proxy testing stopped (${completed.get()}/$total completed)."
+        }
       } finally {
-        _proxyProgress.update { it.copy(isRunning = false) }
+        withContext(NonCancellable) {
+          _proxyProgress.update { it.copy(isRunning = false, currentEndpoint = null) }
+        }
       }
     }
   }
 
   fun testSingleProxy(proxy: ProxyEntity) {
-    viewModelScope.launch {
-      val currentSettings = repository.getSettings()
-      repository.updateProxy(proxy.copy(status = ProxyStatus.TESTING.name, lastError = null))
-      val outcome = proxyEngine.testProxy(proxy, currentSettings)
-      repository.updateProxy(proxy.applyOutcome(outcome))
-      if (!outcome.working) {
-        repository.logError(
-          source = "PROXY_ENGINE",
-          summary = "Proxy failed: ${proxy.displayAddress()}",
-          details = outcome.errorMessage ?: "Connection failed"
-        )
-      }
-      _uiMessage.value = if (outcome.working) {
-        "${proxy.host}:${proxy.port} OK (${outcome.responseTimeMs} ms)"
-      } else {
-        "${proxy.host}:${proxy.port} failed: ${outcome.errorMessage}"
+    networkMonitor?.refresh()
+    if (networkMonitor != null && !networkMonitor.readCurrentStatus().isOnline) {
+      _uiMessage.value = "No internet connection detected on device."
+      return
+    }
+    proxyEngine.resetCancellationFlag()
+    singleProxyTestJob?.cancel()
+    singleProxyTestJob = viewModelScope.launch {
+      try {
+        val currentSettings = repository.getSettings()
+        repository.updateProxy(proxy.copy(status = ProxyStatus.TESTING.name, lastError = null))
+        val outcome = proxyEngine.testProxy(proxy, currentSettings, autoProbeProtocol = true)
+        val updated = proxy.applyOutcome(outcome)
+        repository.updateProxy(updated)
+        if (!outcome.working) {
+          repository.logError(
+            source = "PROXY_ENGINE",
+            summary = "Proxy failed: ${proxy.displayAddress()}",
+            details = outcome.errorMessage ?: "Connection failed"
+          )
+        }
+        val protoNote = outcome.detectedProtocol?.let { " [Detected $it]" } ?: ""
+        _uiMessage.value = if (outcome.working) {
+          "${proxy.host}:${proxy.port} OK$protoNote (${outcome.responseTimeMs} ms)"
+        } else {
+          "${proxy.host}:${proxy.port} failed: ${outcome.errorMessage}"
+        }
+      } catch (_: CancellationException) {
+        withContext(NonCancellable) {
+          repository.resetStuckTestingProxies()
+        }
       }
     }
   }
 
   fun stopProxyTesting() {
+    proxyEngine.cancelActiveTests()
     proxyTestJob?.cancel()
+    singleProxyTestJob?.cancel()
+    _proxyProgress.update { it.copy(isRunning = false, currentEndpoint = null) }
+    viewModelScope.launch(NonCancellable) {
+      repository.resetStuckTestingProxies()
+    }
   }
 
   fun updateProxy(proxy: ProxyEntity) {
@@ -436,7 +487,10 @@ class MainViewModel(
 
       val session = BrowserSessionEntity(
         id = shortId,
-        name = name.trim().ifBlank { "${selectedProfile.brand} ${selectedProfile.name}" },
+        name = name.trim().ifBlank {
+          if (selectedProfile.name.startsWith(selectedProfile.brand, ignoreCase = true)) selectedProfile.name
+          else "${selectedProfile.brand} ${selectedProfile.name}"
+        },
         profileKey = profileKey,
         proxyId = selectedProxy?.id,
         proxyLabel = selectedProxy?.displayAddress() ?: "Direct (No Proxy)",
@@ -478,7 +532,7 @@ class MainViewModel(
       }
 
       val proxy = session.proxyId?.let { repository.getProxyById(it) }
-      sessionManager.getOrCreateContext(session, proxy, currentSettings.proxyTimeoutSeconds)
+      sessionManager.getOrCreateContext(session, proxy, currentSettings.proxyTimeoutSeconds.coerceAtLeast(15))
       val updated = session.copy(
         status = SessionStatus.RUNNING.name,
         proxyLabel = proxy?.displayAddress() ?: "Direct (No Proxy)",
@@ -550,7 +604,7 @@ class MainViewModel(
       val currentSettings = repository.getSettings()
 
       if (session.status == SessionStatus.RUNNING.name) {
-        sessionManager.rebuildContext(session, proxy, currentSettings.proxyTimeoutSeconds)
+        sessionManager.rebuildContext(session, proxy, currentSettings.proxyTimeoutSeconds.coerceAtLeast(15))
       }
 
       repository.upsertSession(
@@ -613,155 +667,197 @@ class MainViewModel(
       _uiMessage.value = "Enter a valid website URL (e.g. https://example.com)."
       return
     }
+    networkMonitor?.refresh()
+    if (networkMonitor != null && !networkMonitor.readCurrentStatus().isOnline) {
+      _uiMessage.value = "No internet connection detected on device. Check Wi-Fi or mobile data."
+      return
+    }
     if (websiteTestJob?.isActive == true) return
 
     val boundedDwell = dwellSeconds.coerceIn(5, 60)
+    proxyEngine.resetCancellationFlag()
 
     websiteTestJob = viewModelScope.launch {
-      val currentSettings = repository.getSettings()
-      repository.updateSettings(
-        currentSettings.copy(
-          websiteTestDwellSeconds = boundedDwell,
-          autoRandomizeProfile = randomizeProfile
-        )
-      )
+      var activeRunKey: String? = null
+      var currentRunningRecord: WebsiteTestEntity? = null
+      var completedRuns = 0
+      var totalRuns = 0
 
-      val proxyQueue: List<ProxyEntity?> = when (proxyMode) {
-        WebsiteTestProxyMode.DIRECT -> listOf(null)
-        WebsiteTestProxyMode.SINGLE_PROXY -> {
-          val p = selectedProxyId?.let { repository.getProxyById(it) }
-          if (p == null) {
-            _uiMessage.value = "Select a proxy or switch to Direct / Rotate Working mode."
-            return@launch
-          }
-          listOf(p)
-        }
-        WebsiteTestProxyMode.ROTATE_WORKING -> {
-          val working = repository.getAllProxies().filter { it.status == ProxyStatus.WORKING.name }
-          if (working.isEmpty()) {
-            _uiMessage.value = "No working proxies available. Test your proxies first or pick Selected/Direct."
-            return@launch
-          }
-          working
-        }
-      }
-
-      var lastUsedProfileId: Long? = null
-      val totalRuns = proxyQueue.size
-      _websiteTestState.value = WebsiteTestRunState(
-        isRunning = true,
-        activeUrl = normalized,
-        completedCount = 0,
-        totalCount = totalRuns
-      )
-
-      for ((index, rawProxy) in proxyQueue.withIndex()) {
-        val profile = if (randomizeProfile) {
-          repository.pickRandomAndroidOrAnyProfile(excludeProfileId = lastUsedProfileId, preferAndroid = true)
-        } else {
-          selectedProfileId?.let { repository.getDeviceProfileById(it) }
-            ?: repository.getAllDeviceProfiles().firstOrNull()
-        }
-
-        if (profile == null) {
-          _uiMessage.value = "No device profiles available."
-          break
-        }
-        lastUsedProfileId = profile.id
-
-        // Enrich proxy Geo-IP (exit IP, city, region, country, timezone) if missing
-        var effectiveProxy = rawProxy
-        if (effectiveProxy != null &&
-          currentSettings.enableGeoIpLookup &&
-          (effectiveProxy.timezone.isNullOrBlank() || effectiveProxy.exitIp.isNullOrBlank())
-        ) {
-          val geo = proxyEngine.resolveGeoIpForProxy(effectiveProxy, currentSettings.proxyTimeoutSeconds)
-          if (geo != null) {
-            effectiveProxy = effectiveProxy.applyGeoDetails(geo)
-            repository.updateProxy(effectiveProxy)
-          }
-        }
-
-        val geoContext = TimezoneLocaleHelper.buildContext(effectiveProxy)
-        val deviceSpecs = "${profile.name} • ${profile.osVersion} • ${profile.ramProfile} RAM • ${profile.storageProfile} ROM"
-        val runKey = "wtest_${System.currentTimeMillis()}_$index"
-        val dummySession = BrowserSessionEntity(
-          id = runKey,
-          name = "Website Test",
-          profileKey = runKey,
-          proxyId = effectiveProxy?.id,
-          proxyLabel = effectiveProxy?.displayAddress() ?: "Direct (No Proxy)",
-          deviceProfileId = profile.id,
-          deviceProfileName = profile.name,
-          browserEngine = "Isolated WebView Dwell Runner",
-          targetUrl = normalized,
-          currentUrl = normalized
-        )
-        val sessionCtx = sessionManager.getOrCreateContext(
-          dummySession,
-          effectiveProxy,
-          currentSettings.proxyTimeoutSeconds
-        )
-
-        val initialRecord = WebsiteTestEntity(
-          url = normalized,
-          proxyId = effectiveProxy?.id,
-          proxyLabel = effectiveProxy?.displayAddress() ?: "Direct (No Proxy)",
-          deviceProfileId = profile.id,
-          deviceProfileName = "${profile.name} (${profile.osVersion})",
-          sessionId = sessionId,
-          status = TestStatus.RUNNING.name,
-          proxyExitIp = geoContext.exitIp,
-          proxyLocation = geoContext.locationAddress,
-          proxyTimezone = geoContext.ianaTimezone,
-          dwellSeconds = boundedDwell,
-          deviceSpecs = deviceSpecs
-        )
-        val rowId = repository.insertWebsiteTest(initialRecord)
-        val runningRecord = initialRecord.copy(id = rowId)
-
-        _websiteTestState.update {
-          it.copy(
-            isRunning = true,
-            activeUrl = normalized,
-            completedCount = index,
-            totalCount = totalRuns,
-            activeDwell = ActiveDwellSession(
-              runKey = runKey,
-              url = normalized,
-              proxy = effectiveProxy,
-              profile = profile,
-              geoContext = geoContext,
-              sessionContext = sessionCtx,
-              dwellTotalSeconds = boundedDwell,
-              dwellRemainingSeconds = boundedDwell,
-              currentProxyIndex = index + 1,
-              totalProxiesInBatch = totalRuns
-            ),
-            latestResult = runningRecord
+      try {
+        val currentSettings = repository.getSettings()
+        repository.updateSettings(
+          currentSettings.copy(
+            websiteTestDwellSeconds = boundedDwell,
+            autoRandomizeProfile = randomizeProfile
           )
+        )
+
+        val proxyQueue: List<ProxyEntity?> = when (proxyMode) {
+          WebsiteTestProxyMode.DIRECT -> listOf(null)
+          WebsiteTestProxyMode.SINGLE_PROXY -> {
+            val p = selectedProxyId?.let { repository.getProxyById(it) }
+            if (p == null) {
+              _uiMessage.value = "Select a proxy or switch to Direct / Rotate Working mode."
+              return@launch
+            }
+            listOf(p)
+          }
+          WebsiteTestProxyMode.ROTATE_WORKING -> {
+            val working = repository.getAllProxies().filter { it.status == ProxyStatus.WORKING.name }
+            if (working.isEmpty()) {
+              _uiMessage.value = "No working proxies available. Test your proxies first or pick Selected/Direct."
+              return@launch
+            }
+            working
+          }
         }
 
-        try {
-          val outcome = websiteEngine.runTest(normalized, effectiveProxy, profile, currentSettings)
+        var lastUsedProfileId: Long? = null
+        totalRuns = proxyQueue.size
+        _websiteTestState.value = WebsiteTestRunState(
+          isRunning = true,
+          activeUrl = normalized,
+          statusMessage = "Preparing test queue ($totalRuns route${if (totalRuns == 1) "" else "s"})...",
+          completedCount = 0,
+          totalCount = totalRuns
+        )
 
-          _websiteTestState.update { state ->
-            state.copy(
-              activeDwell = state.activeDwell?.copy(
-                pageTitle = outcome.pageTitle,
-                httpStatusCode = outcome.httpStatusCode
-              )
+        for ((index, rawProxy) in proxyQueue.withIndex()) {
+          ensureActive()
+
+          val profile = if (randomizeProfile) {
+            repository.pickRandomAndroidOrAnyProfile(excludeProfileId = lastUsedProfileId, preferAndroid = true)
+          } else {
+            selectedProfileId?.let { repository.getDeviceProfileById(it) }
+              ?: repository.getAllDeviceProfiles().firstOrNull()
+          }
+
+          if (profile == null) {
+            _uiMessage.value = "No device profiles available."
+            break
+          }
+          lastUsedProfileId = profile.id
+
+          val routeLabel = rawProxy?.displayAddress() ?: "Direct (No Proxy)"
+          _websiteTestState.update {
+            it.copy(
+              isRunning = true,
+              activeUrl = normalized,
+              statusMessage = "Route ${index + 1}/$totalRuns: Connecting via $routeLabel...",
+              activeDwell = null,
+              completedCount = index,
+              totalCount = totalRuns
             )
           }
 
-          // Keep isolated WebView open for the configured dwell duration (5s - 60s)
-          for (sec in boundedDwell downTo 1) {
-            _websiteTestState.update { state ->
-              state.copy(
-                activeDwell = state.activeDwell?.copy(dwellRemainingSeconds = sec)
+          // Enrich proxy Geo-IP if missing (only before page fetch, never colliding with WebView)
+          var effectiveProxy = rawProxy
+          if (effectiveProxy != null &&
+            currentSettings.enableGeoIpLookup &&
+            (effectiveProxy.timezone.isNullOrBlank() || effectiveProxy.exitIp.isNullOrBlank())
+          ) {
+            val geo = proxyEngine.resolveGeoIpForProxy(effectiveProxy, currentSettings.proxyTimeoutSeconds)
+            ensureActive()
+            if (geo != null) {
+              effectiveProxy = effectiveProxy.applyGeoDetails(geo)
+              repository.updateProxy(effectiveProxy)
+            }
+          }
+
+          val geoContext = TimezoneLocaleHelper.buildContext(effectiveProxy)
+          val deviceSpecs = "${profile.name} • ${profile.osVersion} • ${profile.ramProfile} RAM • ${profile.storageProfile} ROM"
+          val runKey = "wtest_${System.currentTimeMillis()}_$index"
+          activeRunKey = runKey
+
+          val dummySession = BrowserSessionEntity(
+            id = runKey,
+            name = "Website Test",
+            profileKey = runKey,
+            proxyId = effectiveProxy?.id,
+            proxyLabel = effectiveProxy?.displayAddress() ?: "Direct (No Proxy)",
+            deviceProfileId = profile.id,
+            deviceProfileName = profile.name,
+            browserEngine = "Isolated WebView Dwell Runner",
+            targetUrl = normalized,
+            currentUrl = normalized
+          )
+          val sessionCtx = sessionManager.getOrCreateContext(
+            dummySession,
+            effectiveProxy,
+            currentSettings.proxyTimeoutSeconds.coerceAtLeast(15)
+          )
+
+          val initialRecord = WebsiteTestEntity(
+            url = normalized,
+            proxyId = effectiveProxy?.id,
+            proxyLabel = effectiveProxy?.displayAddress() ?: "Direct (No Proxy)",
+            deviceProfileId = profile.id,
+            deviceProfileName = "${profile.name} (${profile.osVersion})",
+            sessionId = sessionId,
+            status = TestStatus.RUNNING.name,
+            proxyExitIp = geoContext.exitIp,
+            proxyLocation = geoContext.locationAddress,
+            proxyTimezone = geoContext.ianaTimezone,
+            dwellSeconds = boundedDwell,
+            deviceSpecs = deviceSpecs
+          )
+          val rowId = repository.insertWebsiteTest(initialRecord)
+          val runningRecord = initialRecord.copy(id = rowId)
+          currentRunningRecord = runningRecord
+
+          _websiteTestState.update {
+            it.copy(
+              statusMessage = "Route ${index + 1}/$totalRuns: Loading $normalized via $routeLabel...",
+              latestResult = runningRecord
+            )
+          }
+
+          // Fetch main page ONCE via sessionCtx.okHttpClient before mounting WebView (prevents double-hitting proxy)
+          val outcome = websiteEngine.runTestWithClient(
+            url = normalized,
+            proxy = effectiveProxy,
+            profile = profile,
+            settings = currentSettings,
+            existingClient = sessionCtx.okHttpClient
+          )
+          ensureActive()
+
+          if (outcome.passed) {
+            outcome.preloadedResponse?.let { preloaded ->
+              sessionManager.storePreloadedMainResponse(runKey, preloaded)
+            }
+            val displayUrl = outcome.finalUrl ?: normalized
+
+            _websiteTestState.update {
+              it.copy(
+                statusMessage = null,
+                activeDwell = ActiveDwellSession(
+                  runKey = runKey,
+                  url = displayUrl,
+                  proxy = effectiveProxy,
+                  profile = profile,
+                  geoContext = geoContext,
+                  sessionContext = sessionCtx,
+                  dwellTotalSeconds = boundedDwell,
+                  dwellRemainingSeconds = boundedDwell,
+                  currentProxyIndex = index + 1,
+                  totalProxiesInBatch = totalRuns,
+                  pageTitle = outcome.pageTitle,
+                  httpStatusCode = outcome.httpStatusCode
+                )
               )
             }
-            delay(1000L)
+
+            // Keep isolated WebView open for the configured dwell duration (5s - 60s)
+            for (sec in boundedDwell downTo 1) {
+              ensureActive()
+              _websiteTestState.update { state ->
+                state.copy(
+                  activeDwell = state.activeDwell?.copy(dwellRemainingSeconds = sec)
+                )
+              }
+              delay(1000L)
+            }
           }
 
           val completedRecord = runningRecord.copy(
@@ -773,14 +869,18 @@ class MainViewModel(
             ttfbMs = outcome.ttfbMs,
             loadDurationMs = outcome.loadDurationMs,
             pageTitle = _websiteTestState.value.activeDwell?.pageTitle ?: outcome.pageTitle,
-            renderingSummary = "${outcome.renderingSummary ?: ""} • TZ ${geoContext.ianaTimezone} • Dwell ${boundedDwell}s".trim(),
+            renderingSummary = "${outcome.renderingSummary ?: ""} • TZ ${geoContext.ianaTimezone} • Dwell ${if (outcome.passed) boundedDwell else 0}s".trim(),
             headersSummary = outcome.headersSummary,
             errorMessage = outcome.errorMessage
           )
           repository.updateWebsiteTest(completedRecord)
+          currentRunningRecord = null
+          completedRuns = index + 1
+
           _websiteTestState.update {
             it.copy(
-              completedCount = index + 1,
+              activeDwell = null,
+              completedCount = completedRuns,
               latestResult = completedRecord
             )
           }
@@ -798,33 +898,44 @@ class MainViewModel(
               subtitle = "${profile.name} (${profile.osVersion}) • ${geoContext.ianaTimezone} • ${runningRecord.proxyLabel}"
             )
           }
-        } catch (_: CancellationException) {
-          _websiteTestState.update { it.copy(activeDwell = null) }
-          val stopped = runningRecord.copy(
-            status = TestStatus.STOPPED.name,
-            errorMessage = "Test stopped by user"
-          )
-          repository.updateWebsiteTest(stopped)
-          _websiteTestState.value = WebsiteTestRunState(
-            isRunning = false,
-            completedCount = index,
-            totalCount = totalRuns,
-            latestResult = stopped
-          )
-          return@launch
-        } finally {
-          _websiteTestState.update { it.copy(activeDwell = null) }
-          withContext(kotlinx.coroutines.NonCancellable) {
+
+          withContext(NonCancellable) {
             delay(150L)
             sessionManager.resetSessionData(runKey, runKey)
+            activeRunKey = null
+          }
+        }
+
+        _uiMessage.value = "Completed website test across $totalRuns route${if (totalRuns == 1) "" else "s"}."
+      } catch (_: CancellationException) {
+        withContext(NonCancellable) {
+          currentRunningRecord?.let { running ->
+            val stopped = running.copy(
+              status = TestStatus.STOPPED.name,
+              errorMessage = "Test stopped by user"
+            )
+            repository.updateWebsiteTest(stopped)
+            _websiteTestState.update { it.copy(latestResult = stopped) }
+          }
+          repository.stopAllRunningWebsiteTests()
+          _uiMessage.value = "Website testing stopped ($completedRuns/$totalRuns completed)."
+        }
+      } finally {
+        withContext(NonCancellable) {
+          activeRunKey?.let { key ->
+            delay(120L)
+            sessionManager.resetSessionData(key, key)
+          }
+          repository.stopAllRunningWebsiteTests()
+          _websiteTestState.update {
+            it.copy(
+              isRunning = false,
+              statusMessage = null,
+              activeDwell = null
+            )
           }
         }
       }
-
-      _websiteTestState.update {
-        it.copy(isRunning = false, activeDwell = null, completedCount = totalRuns)
-      }
-      _uiMessage.value = "Completed website test across $totalRuns route${if (totalRuns == 1) "" else "s"}."
     }
   }
 
@@ -836,7 +947,20 @@ class MainViewModel(
   }
 
   fun stopWebsiteTest() {
+    websiteEngine.cancelActiveTests()
+    proxyEngine.cancelActiveTests()
+    sessionManager.cancelWebsiteTestContexts()
     websiteTestJob?.cancel()
+    _websiteTestState.update {
+      it.copy(
+        isRunning = false,
+        statusMessage = null,
+        activeDwell = null
+      )
+    }
+    viewModelScope.launch(NonCancellable) {
+      repository.stopAllRunningWebsiteTests()
+    }
   }
 
   fun deleteWebsiteTest(id: Long) {
@@ -845,6 +969,7 @@ class MainViewModel(
 
   fun clearWebsiteTests() {
     viewModelScope.launch {
+      stopWebsiteTest()
       repository.clearWebsiteTests()
       _websiteTestState.value = WebsiteTestRunState()
       _uiMessage.value = "Website test history cleared."
@@ -897,12 +1022,13 @@ class MainViewModelFactory(
   private val repository: AppRepository,
   private val proxyEngine: ProxyTestingEngine,
   private val websiteEngine: WebsiteTestingEngine,
-  private val sessionManager: BrowserSessionManager
+  private val sessionManager: BrowserSessionManager,
+  private val networkMonitor: NetworkConnectivityMonitor? = null
 ) : ViewModelProvider.Factory {
   @Suppress("UNCHECKED_CAST")
   override fun <T : ViewModel> create(modelClass: Class<T>): T {
     if (modelClass.isAssignableFrom(MainViewModel::class.java)) {
-      return MainViewModel(repository, proxyEngine, websiteEngine, sessionManager) as T
+      return MainViewModel(repository, proxyEngine, websiteEngine, sessionManager, networkMonitor) as T
     }
     throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
   }

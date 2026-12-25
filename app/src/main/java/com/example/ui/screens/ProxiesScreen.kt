@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.db.ProxyEntity
 import com.example.data.db.ProxyProtocol
 import com.example.data.db.ProxyStatus
+import com.example.network.NetworkHealthStatus
 import com.example.ui.ProxyImportReport
 import com.example.ui.ProxyTestingProgress
 import com.example.ui.components.ConfirmActionDialog
@@ -88,6 +89,7 @@ fun ProxiesScreen(
   proxies: List<ProxyEntity>,
   defaultProtocol: ProxyProtocol,
   progress: ProxyTestingProgress,
+  networkStatus: NetworkHealthStatus = NetworkHealthStatus(),
   isImporting: Boolean,
   importReport: ProxyImportReport?,
   onImportBulk: (String, ProxyProtocol) -> Unit,
@@ -102,12 +104,15 @@ fun ProxiesScreen(
   onClearAll: () -> Unit,
   onBuildExportText: (Boolean) -> String,
   onNotify: (String) -> Unit,
+  concurrencyLimit: Int = 20,
+  onChangeConcurrency: (Int) -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
 
   var bulkInput by remember { mutableStateOf("") }
+  var autoDetectMode by remember { mutableStateOf(true) }
   var selectedDefaultProto by remember(defaultProtocol) { mutableStateOf(defaultProtocol) }
   var selectedFilter by remember { mutableStateOf(ProxyFilterTab.ALL) }
   var editingProxy by remember { mutableStateOf<ProxyEntity?>(null) }
@@ -220,7 +225,7 @@ fun ProxiesScreen(
           )
 
           Text(
-            text = "Default protocol when scheme is omitted:",
+            text = "Protocol auto-detect (reads HTTP/HTTPS/SOCKS4/SOCKS5 labels in file, or uses fallback):",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
           )
@@ -230,10 +235,22 @@ fun ProxiesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
           ) {
+            FilterChip(
+              selected = autoDetectMode,
+              onClick = {
+                autoDetectMode = true
+                selectedDefaultProto = defaultProtocol
+              },
+              label = { Text("Auto") },
+              modifier = Modifier.testTag("proxy_proto_chip_auto")
+            )
             ProxyProtocol.entries.forEach { proto ->
               FilterChip(
-                selected = selectedDefaultProto == proto,
-                onClick = { selectedDefaultProto = proto },
+                selected = !autoDetectMode && selectedDefaultProto == proto,
+                onClick = {
+                  autoDetectMode = false
+                  selectedDefaultProto = proto
+                },
                 label = { Text(proto.displayName) },
                 modifier = Modifier.testTag("proxy_proto_chip_${proto.name.lowercase()}")
               )
@@ -346,6 +363,16 @@ fun ProxiesScreen(
               text = "Added: ${importReport.addedCount} • Duplicates skipped: ${importReport.skippedDuplicates} • Invalid: ${importReport.invalidLines.size}",
               style = MaterialTheme.typography.bodySmall
             )
+            if (importReport.detectedProtocolCounts.isNotEmpty()) {
+              val breakdown = importReport.detectedProtocolCounts.entries.joinToString(", ") { (proto, count) ->
+                "$count $proto"
+              }
+              Text(
+                text = "Detected protocols: $breakdown",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+              )
+            }
             importReport.invalidLines.take(5).forEach { inv ->
               Text(
                 text = "Line ${inv.lineNumber}: '${inv.rawText}' — ${inv.reason}",
@@ -366,6 +393,18 @@ fun ProxiesScreen(
         border = BorderStroke(1.dp, statusColors.borderSubtle)
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text("Connectivity Checker", style = MaterialTheme.typography.titleSmall)
+            StatusBadge(
+              label = networkStatus.transportLabel,
+              color = if (networkStatus.isOnline) statusColors.success else MaterialTheme.colorScheme.error,
+              containerColor = if (networkStatus.isOnline) statusColors.successContainer else MaterialTheme.colorScheme.errorContainer
+            )
+          }
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -406,6 +445,28 @@ fun ProxiesScreen(
                 Spacer(Modifier.width(4.dp))
                 Text("Retry Failed")
               }
+            }
+          }
+
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+          ) {
+            Text(
+              text = "Speed:",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.align(Alignment.CenterVertically)
+            )
+            listOf(10, 20, 35, 50).forEach { workers ->
+              FilterChip(
+                selected = concurrencyLimit == workers,
+                onClick = { onChangeConcurrency(workers) },
+                enabled = !progress.isRunning,
+                label = { Text("${workers}x") },
+                modifier = Modifier.testTag("proxy_speed_chip_$workers")
+              )
             }
           }
 
@@ -660,6 +721,7 @@ private fun ProxyRowCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
           IconButton(
             onClick = onTest,
+            enabled = status != ProxyStatus.TESTING,
             modifier = Modifier.testTag("proxy_test_single_${proxy.id}")
           ) {
             Icon(
@@ -713,9 +775,10 @@ private fun EditProxyDialog(
     title = { Text("Edit Proxy") },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-          modifier = Modifier.horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(6.dp)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
           ProxyProtocol.entries.forEach { proto ->
             FilterChip(

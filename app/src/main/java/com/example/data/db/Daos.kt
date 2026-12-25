@@ -45,6 +45,9 @@ interface ProxyDao {
 
   @Query("DELETE FROM proxies")
   suspend fun deleteAll()
+
+  @Query("UPDATE proxies SET status = 'UNTESTED' WHERE status = 'TESTING'")
+  suspend fun resetStuckTesting()
 }
 
 @Dao
@@ -129,6 +132,9 @@ interface WebsiteTestDao {
 
   @Query("DELETE FROM website_tests")
   suspend fun deleteAll()
+
+  @Query("UPDATE website_tests SET status = 'STOPPED', errorMessage = COALESCE(errorMessage, 'Test stopped by user') WHERE status = 'RUNNING'")
+  suspend fun stopAllRunning()
 }
 
 @Dao

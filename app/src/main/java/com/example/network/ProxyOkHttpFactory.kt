@@ -7,6 +7,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -21,6 +22,7 @@ import javax.net.ssl.SSLSocketFactory
 import okhttp3.Cache
 import okhttp3.CookieJar
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 
 /**
@@ -29,19 +31,40 @@ import okhttp3.OkHttpClient
  */
 object ProxyOkHttpFactory {
 
+  private val ipv4LiteralRegex = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
+
+  private val ipv4FirstDns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+      return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+    }
+  }
+
+  fun isTcpReachable(host: String, port: Int, timeoutMs: Int): Boolean {
+    return runCatching {
+      Socket().use { socket ->
+        socket.tcpNoDelay = true
+        socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(1500, 15000))
+        true
+      }
+    }.getOrDefault(false)
+  }
+
   fun createClient(
     proxy: ProxyEntity?,
     timeoutSeconds: Int,
     cookieJar: CookieJar = CookieJar.NO_COOKIES,
     cache: Cache? = null,
-    followRedirects: Boolean = true
+    followRedirects: Boolean = true,
+    baseClient: OkHttpClient? = null
   ): OkHttpClient {
     val timeout = timeoutSeconds.coerceIn(2, 60).toLong()
-    val builder = OkHttpClient.Builder()
+    val builder = (baseClient?.newBuilder() ?: OkHttpClient.Builder())
+      .dns(ipv4FirstDns)
       .connectTimeout(timeout, TimeUnit.SECONDS)
       .readTimeout(timeout, TimeUnit.SECONDS)
       .writeTimeout(timeout, TimeUnit.SECONDS)
-      .callTimeout(timeout * 2, TimeUnit.SECONDS)
+      .callTimeout((timeout * 2).coerceAtLeast(12L), TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
       .cookieJar(cookieJar)
       .followRedirects(followRedirects)
       .followSslRedirects(followRedirects)
@@ -132,6 +155,7 @@ private class TunneledProxySocket(
 
     val rawSocket = Socket()
     rawSocket.soTimeout = effectiveTimeout
+    rawSocket.tcpNoDelay = true
     try {
       rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), effectiveTimeout)
       val targetHost = inetTarget.hostString
@@ -318,18 +342,32 @@ private fun performSocks5Handshake(
     else -> throw IOException("Unsupported SOCKS5 auth method: $selectedMethod")
   }
 
-  // 2. CONNECT request (ATYP = 0x03 domain name)
-  val hostBytes = targetHost.toByteArray(StandardCharsets.US_ASCII)
-  if (hostBytes.size > 255) throw IOException("Target hostname too long for SOCKS5")
-  val connectReq = ByteArray(7 + hostBytes.size)
-  connectReq[0] = 0x05
-  connectReq[1] = 0x01 // CONNECT
-  connectReq[2] = 0x00 // RSV
-  connectReq[3] = 0x03 // DOMAINNAME
-  connectReq[4] = hostBytes.size.toByte()
-  System.arraycopy(hostBytes, 0, connectReq, 5, hostBytes.size)
-  connectReq[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
-  connectReq[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+  // 2. CONNECT request (ATYP = 0x01 for IPv4 literal, 0x03 for domain name)
+  val ipv4Bytes = parseIpv4LiteralOrNull(targetHost)
+  val connectReq = if (ipv4Bytes != null) {
+    byteArrayOf(
+      0x05,
+      0x01, // CONNECT
+      0x00, // RSV
+      0x01, // IPv4
+      ipv4Bytes[0], ipv4Bytes[1], ipv4Bytes[2], ipv4Bytes[3],
+      ((targetPort shr 8) and 0xFF).toByte(),
+      (targetPort and 0xFF).toByte()
+    )
+  } else {
+    val hostBytes = targetHost.toByteArray(StandardCharsets.US_ASCII)
+    if (hostBytes.size > 255) throw IOException("Target hostname too long for SOCKS5")
+    ByteArray(7 + hostBytes.size).also { req ->
+      req[0] = 0x05
+      req[1] = 0x01 // CONNECT
+      req[2] = 0x00 // RSV
+      req[3] = 0x03 // DOMAINNAME
+      req[4] = hostBytes.size.toByte()
+      System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+      req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
+      req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+    }
+  }
   out.write(connectReq)
   out.flush()
 
@@ -382,4 +420,16 @@ private fun readAsciiLine(input: InputStream): String {
     if (b != '\r'.code) bytes.add(b.toByte())
   }
   return String(bytes.toByteArray(), StandardCharsets.US_ASCII)
+}
+
+private fun parseIpv4LiteralOrNull(host: String): ByteArray? {
+  val parts = host.split('.')
+  if (parts.size != 4) return null
+  val bytes = ByteArray(4)
+  for (i in 0 until 4) {
+    val num = parts[i].toIntOrNull() ?: return null
+    if (num !in 0..255) return null
+    bytes[i] = num.toByte()
+  }
+  return bytes
 }

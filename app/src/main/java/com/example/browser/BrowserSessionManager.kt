@@ -58,6 +58,16 @@ class IsolatedCookieJar : CookieJar {
   }
 }
 
+data class PreloadedMainResponse(
+  val url: String,
+  val statusCode: Int,
+  val statusMessage: String,
+  val mimeType: String,
+  val encoding: String,
+  val headers: Map<String, String>,
+  val bodyBytes: ByteArray
+)
+
 data class SessionRuntimeContext(
   val sessionId: String,
   val profileKey: String,
@@ -65,7 +75,8 @@ data class SessionRuntimeContext(
   val cookieJar: IsolatedCookieJar,
   val cache: Cache,
   val okHttpClient: OkHttpClient,
-  val usesWebKitMultiProfile: Boolean
+  val usesWebKitMultiProfile: Boolean,
+  val preloadedResponses: ConcurrentHashMap<String, PreloadedMainResponse> = ConcurrentHashMap()
 )
 
 class BrowserSessionManager(private val appContext: Context) {
@@ -162,6 +173,10 @@ class BrowserSessionManager(private val appContext: Context) {
     }
   }
 
+  fun storePreloadedMainResponse(sessionId: String, preloaded: PreloadedMainResponse) {
+    contexts[sessionId]?.preloadedResponses?.put(preloaded.url, preloaded)
+  }
+
   /**
    * Routes GET/HEAD HTTP(S) WebView requests through the session's isolated OkHttpClient so each
    * session uses its own proxy (HTTP/HTTPS/SOCKS4/SOCKS5), cookie jar, and HTTP cache.
@@ -179,6 +194,24 @@ class BrowserSessionManager(private val appContext: Context) {
     if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) return null
     if (method != "GET" && method != "HEAD") return null
 
+    // Serve preloaded main-frame document once to avoid hitting rate-limited proxies twice
+    if (request.isForMainFrame && method == "GET") {
+      val preloaded = context.preloadedResponses.remove(urlStr)
+        ?: context.preloadedResponses.remove(urlStr.trimEnd('/'))
+      if (preloaded != null) {
+        val bytes = injectTimezoneShimIfHtml(preloaded.bodyBytes, preloaded.mimeType, timezoneShimScript)
+        onLog("NET", "${preloaded.statusCode} PRELOADED $urlStr (${bytes.size} B)")
+        return WebResourceResponse(
+          preloaded.mimeType,
+          preloaded.encoding,
+          preloaded.statusCode,
+          preloaded.statusMessage.ifBlank { "OK" },
+          preloaded.headers,
+          ByteArrayInputStream(bytes)
+        )
+      }
+    }
+
     return try {
       val reqBuilder = Request.Builder().url(urlStr)
       if (method == "HEAD") reqBuilder.head() else reqBuilder.get()
@@ -186,7 +219,13 @@ class BrowserSessionManager(private val appContext: Context) {
       request.requestHeaders?.forEach { (k, v) ->
         if (!k.equals("Cookie", ignoreCase = true) &&
           !k.equals("Host", ignoreCase = true) &&
-          !k.equals("Accept-Language", ignoreCase = true)
+          !k.equals("Accept-Language", ignoreCase = true) &&
+          !k.equals("Accept-Encoding", ignoreCase = true) &&
+          !k.equals("Connection", ignoreCase = true) &&
+          !k.equals("Keep-Alive", ignoreCase = true) &&
+          !k.equals("Proxy-Connection", ignoreCase = true) &&
+          !k.equals("Transfer-Encoding", ignoreCase = true) &&
+          !k.equals("Content-Length", ignoreCase = true)
         ) {
           reqBuilder.header(k, v)
         }
@@ -220,23 +259,8 @@ class BrowserSessionManager(private val appContext: Context) {
       var bytes = response.body?.bytes() ?: ByteArray(0)
       response.close()
 
-      if (request.isForMainFrame &&
-        !timezoneShimScript.isNullOrBlank() &&
-        mimeType.contains("html", ignoreCase = true)
-      ) {
-        val html = bytes.toString(Charsets.UTF_8)
-        val scriptTag = "<script>$timezoneShimScript</script>"
-        val injected = when {
-          html.contains("<head>", ignoreCase = true) ->
-            html.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>$scriptTag")
-          html.contains("<html", ignoreCase = true) ->
-            html.replaceFirst(Regex("(<html[^>]*>)", RegexOption.IGNORE_CASE), "$1<head>$scriptTag</head>")
-          else -> "$scriptTag$html"
-        }
-        bytes = injected.toByteArray(Charsets.UTF_8)
-      }
-
       if (request.isForMainFrame) {
+        bytes = injectTimezoneShimIfHtml(bytes, mimeType, timezoneShimScript)
         onLog("NET", "${response.code} $method $urlStr (${bytes.size} B)")
       }
 
@@ -296,8 +320,38 @@ class BrowserSessionManager(private val appContext: Context) {
     }
   }
 
+  private fun injectTimezoneShimIfHtml(
+    bytes: ByteArray,
+    mimeType: String,
+    timezoneShimScript: String?
+  ): ByteArray {
+    if (timezoneShimScript.isNullOrBlank() || !mimeType.contains("html", ignoreCase = true)) {
+      return bytes
+    }
+    val html = bytes.toString(Charsets.UTF_8)
+    val scriptTag = "<script>$timezoneShimScript</script>"
+    val injected = when {
+      html.contains("<head>", ignoreCase = true) ->
+        html.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>$scriptTag")
+      html.contains("<html", ignoreCase = true) ->
+        html.replaceFirst(Regex("(<html[^>]*>)", RegexOption.IGNORE_CASE), "$1<head>$scriptTag</head>")
+      else -> "$scriptTag$html"
+    }
+    return injected.toByteArray(Charsets.UTF_8)
+  }
+
+  fun cancelWebsiteTestContexts() {
+    contexts.keys.filter { it.startsWith("wtest_") }.forEach { key ->
+      contexts[key]?.let { ctx ->
+        runCatching { ctx.okHttpClient.dispatcher.cancelAll() }
+        runCatching { ctx.okHttpClient.connectionPool.evictAll() }
+      }
+    }
+  }
+
   fun releaseContext(sessionId: String) {
     contexts.remove(sessionId)?.let { ctx ->
+      runCatching { ctx.okHttpClient.dispatcher.cancelAll() }
       runCatching { ctx.okHttpClient.dispatcher.executorService.shutdown() }
       runCatching { ctx.okHttpClient.connectionPool.evictAll() }
       runCatching { ctx.cache.close() }

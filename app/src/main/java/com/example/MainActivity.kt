@@ -93,7 +93,8 @@ class MainActivity : ComponentActivity() {
       repository = container.repository,
       proxyEngine = container.proxyTestingEngine,
       websiteEngine = container.websiteTestingEngine,
-      sessionManager = container.browserSessionManager
+      sessionManager = container.browserSessionManager,
+      networkMonitor = container.networkMonitor
     )
 
     setContent {
@@ -128,6 +129,7 @@ fun ProxyBrowserManagerRoot(viewModel: MainViewModel) {
   val isImportingProxies by viewModel.isImportingProxies.collectAsStateWithLifecycle()
   val importReport by viewModel.lastImportReport.collectAsStateWithLifecycle()
   val websiteRunState by viewModel.websiteTestState.collectAsStateWithLifecycle()
+  val networkStatus by viewModel.networkStatus.collectAsStateWithLifecycle()
   val uiMessage by viewModel.uiMessage.collectAsStateWithLifecycle()
 
   LaunchedEffect(uiMessage) {
@@ -257,6 +259,7 @@ fun ProxyBrowserManagerRoot(viewModel: MainViewModel) {
                 proxies = proxies,
                 defaultProtocol = ProxyProtocol.fromString(settings.defaultProxyProtocol),
                 progress = proxyProgress,
+                networkStatus = networkStatus,
                 isImporting = isImportingProxies,
                 importReport = importReport,
                 onImportBulk = { raw, proto -> viewModel.importBulkProxies(raw, proto) },
@@ -270,7 +273,11 @@ fun ProxyBrowserManagerRoot(viewModel: MainViewModel) {
                 onDeleteFailed = viewModel::deleteFailedProxies,
                 onClearAll = viewModel::clearAllProxies,
                 onBuildExportText = viewModel::buildExportContent,
-                onNotify = { msg -> viewModel.showMessage(msg) }
+                onNotify = { msg -> viewModel.showMessage(msg) },
+                concurrencyLimit = settings.proxyConcurrencyLimit,
+                onChangeConcurrency = { workers ->
+                  viewModel.updateSettings { it.copy(proxyConcurrencyLimit = workers.coerceIn(1, 50)) }
+                }
               )
             }
             composable(AppDestination.PROFILES.route) {
@@ -307,6 +314,7 @@ fun ProxyBrowserManagerRoot(viewModel: MainViewModel) {
                 settings = settings,
                 testHistory = websiteTests,
                 runState = websiteRunState,
+                networkStatus = networkStatus,
                 sessionManager = viewModel.sessionManager,
                 onStartTest = { url, mode, proxyId, randomize, profileId, dwellSec ->
                   viewModel.startWebsiteTest(url, mode, proxyId, randomize, profileId, dwellSec)
@@ -323,7 +331,8 @@ fun ProxyBrowserManagerRoot(viewModel: MainViewModel) {
                 errorLogs = errorLogs,
                 onUpdateSettings = viewModel::updateSettings,
                 onResetSettings = viewModel::resetSettings,
-                onClearErrorLogs = viewModel::clearErrorLogs
+                onClearErrorLogs = viewModel::clearErrorLogs,
+                onNotify = viewModel::showMessage
               )
             }
           }

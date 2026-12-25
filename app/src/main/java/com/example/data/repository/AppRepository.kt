@@ -48,6 +48,8 @@ class AppRepository(private val db: AppDatabase) {
         }
       }
     }
+    db.proxyDao().resetStuckTesting()
+    db.websiteTestDao().stopAllRunning()
   }
 
   suspend fun getSettings(): AppSettingsEntity {
@@ -100,7 +102,17 @@ class AppRepository(private val db: AppDatabase) {
     return added to skippedDuplicates
   }
 
-  suspend fun updateProxy(proxy: ProxyEntity) = db.proxyDao().update(proxy)
+  suspend fun updateProxy(proxy: ProxyEntity) {
+    val existing = db.proxyDao().findDuplicate(proxy.protocol, proxy.host, proxy.port)
+    if (existing != null && existing.id != proxy.id) {
+      db.proxyDao().update(proxy.copy(id = existing.id))
+      db.proxyDao().deleteById(proxy.id)
+    } else {
+      db.proxyDao().update(proxy)
+    }
+  }
+
+  suspend fun resetStuckTestingProxies() = db.proxyDao().resetStuckTesting()
 
   suspend fun deleteProxy(id: Long) = db.proxyDao().deleteById(id)
 
@@ -176,6 +188,8 @@ class AppRepository(private val db: AppDatabase) {
   suspend fun deleteWebsiteTest(id: Long) = db.websiteTestDao().deleteById(id)
 
   suspend fun clearWebsiteTests() = db.websiteTestDao().deleteAll()
+
+  suspend fun stopAllRunningWebsiteTests() = db.websiteTestDao().stopAllRunning()
 
   suspend fun logError(source: String, summary: String, details: String) {
     db.errorLogDao().insert(ErrorLogEntity(source = source, summary = summary, details = details))
